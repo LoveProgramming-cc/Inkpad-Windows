@@ -1,470 +1,708 @@
 --- a/model.py
 +++ b/model.py
-@@ -116,6 +116,25 @@
-         if self.pts:
-             self.update_bbox()
+@@ -3,6 +3,7 @@
+ Units are PDF points. Every item draws itself onto a cairo context, so the
+ screen cache, thumbnails, PNG export and vector PDF export share one code path.
+ """
++from copy import copy
+ import base64
+ import hashlib
+ import io
+@@ -10,6 +11,7 @@
+ import math
+ import os
+ import struct
++import tempfile
+ import threading
+ import time
+ import uuid
+@@ -123,7 +125,7 @@
+             self.__dict__.pop('_frozen', None)
+         object.__setattr__(self, name, value)
  
-+    _frozen = None
+-    def save_view(self):
++    def save_view(self, packed=None):
+         # The editor finalises in-place point edits with update_bbox(). Attribute
+         # changes (including tape state and IDs) invalidate this detached copy.
+         if self._frozen is None:
+@@ -132,6 +134,12 @@
+             frozen.__dict__ = vars(self).copy()
+             frozen.pts = tuple(self.pts)
+             frozen.color = tuple(self.color)
++            # All caches on a detached stroke are populated by its owner before
++            # publishing it. Thumbnail and persistence workers only read it.
++            frozen._packed = packed if packed is not None else pack_points(frozen.pts)
++            data = frozen.to_json(None)
++            data['id'] = frozen.id
++            frozen._save_json = json.dumps(data, separators=(',', ':'))
+             self.__dict__['_frozen'] = frozen
+         return self._frozen
+ 
+@@ -357,7 +365,13 @@
+         return False
+ 
+ 
+-_measure_cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
++_text_context = threading.local()
 +
-+    def __setattr__(self, name, value):
-+        if self._frozen is not None:
-+            self.__dict__.pop('_frozen', None)
-+        object.__setattr__(self, name, value)
 +
-+    def save_view(self):
-+        # The editor finalises in-place point edits with update_bbox(). Attribute
-+        # changes (including tape state and IDs) invalidate this detached copy.
-+        if self._frozen is None:
-+            item_id(self)
-+            frozen = object.__new__(Stroke)
-+            frozen.__dict__ = vars(self).copy()
-+            frozen.pts = tuple(self.pts)
-+            frozen.color = tuple(self.color)
-+            self.__dict__['_frozen'] = frozen
-+        return self._frozen
-+
-     def w_at(self, p):
-         if self.tool == 'fountain':
-             return self.width * max(0.15, 1 + self.sens * 1.2 * (p - 0.5))
-@@ -129,7 +148,7 @@
++def measure_context():
++    if not hasattr(_text_context, 'cr'):
++        _text_context.cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
++    return _text_context.cr
+ 
+ 
+ class Text(_Box):
+@@ -369,7 +383,7 @@
+         self.update_bbox()
+ 
      def update_bbox(self):
-         self.bbox = geom.bbox_of(self.pts, self.pad())
- 
--    on_dark = False   # set by ink_on() for the page about to be drawn
-+    paper_state = threading.local()   # cover and canvas can render different pages concurrently
- 
-     def draw(self, cr):
-         if not self.pts:
-@@ -148,7 +167,7 @@
-             cr.save()
-             # Multiplying darkens, which is what a marker does on light paper but
-             # would make it invisible on a dark one.
--            if not Stroke.on_dark:
-+            if not getattr(Stroke.paper_state, 'dark', False):
-                 cr.set_operator(cairo.OPERATOR_MULTIPLY)
-             cr.set_source_rgba(*self.color, HL_ALPHA)
-         else:
-@@ -224,8 +243,13 @@
-                       [_rot_pt(k, w, h, x, y) + (p,) for x, y, p in self.pts], self.sens, self.dash)
- 
-     def to_json(self, ctx):
-+        packed = getattr(self, '_packed', None)
-+        if packed is None:
-+            packed = pack_points(self.pts)
-+            if isinstance(self.pts, tuple):  # only detached, immutable stroke views
-+                self._packed = packed
-         d = {'k': 's', 't': self.tool, 'c': list(self.color), 'w': self.width, 'ps': self.sens, 'd': self.dash,
--             'q': pack_points(self.pts)}
-+             'q': packed}
-         if self.open:
-             d['o'] = True
-         return d
-@@ -503,6 +527,11 @@
-     box = None
-     for it in page.items:
-         box = union(box, it.bbox)
-+    return board_box(page, box)
+-        w, h = ptext.measure(_measure_cr, self.text, self.size, self.wrap)
++        w, h = ptext.measure(measure_context(), self.text, self.size, self.wrap)
+         pad = self.size * 0.7 if self.bg else 2
+         if self.bg and self.wrap:
+             w = max(w, self.wrap)   # a note keeps its width however little is written on it
+@@ -480,6 +494,7 @@
+         self.color = tuple(color)
+         self.id = new_id()
+         self.rev = 0          # counts changes to the items, so an unchanged page is not serialised again
++        self._gone_json = None
+         self.gone = set()     # ids of items removed from this page, kept so that a sync can tell
+         self._blob = None     # (rev, serialised items)
+         self.board = board    # a whiteboard: one very large page, shown and exported cropped to its content
+@@ -491,6 +506,14 @@
+         self.items = []
+         self.mt = 0.0         # when the settings above were last changed, for merging two versions
+         self._sign = None     # ...and what they were when that was last looked at
 +
++    def gone_json(self):
++        # Keep an immutable key as callers may replace or mutate the set at merge.
++        cached = self._gone_json
++        if cached is None or cached[0] != self.gone:
++            gone = frozenset(self.gone)
++            cached = self._gone_json = (gone, json.dumps(sorted(gone)[-GONE_LIMIT:], separators=(',', ':')))
++        return cached[1]
+ 
+     def template(self):
+         return {'w': self.w, 'h': self.h, 'paper': self.paper, 'color': self.color}
+@@ -1018,6 +1041,7 @@
+         self.redo_stack = []
+         self.listeners = []
+         self._cover = None
++        self._cover_key = None
+         self.id = uuid.uuid4().hex  # stable across renames and moves; what sync tracks
+         self.gone_pages = set()     # ids of pages removed from the document
+         self.cover_spec = None      # (style, colour) of a designed cover; None shows the first page
+@@ -1031,7 +1055,8 @@
+ 
+     def emit(self, *event):
+         kind = event[0]
+-        if kind == 'pages' or (kind in ('added', 'dirty') and self.pages and event[1] is self.pages[0]):
++        if self.cover_spec is None and (kind == 'pages' or
++                (kind in ('added', 'dirty') and self.pages and event[1] is self.pages[0])):
+             self._cover = None
+         for fn in list(self.listeners):
+             fn(*event)
+@@ -1168,7 +1193,19 @@
+         self._cover = None
+         self.touch()
+ 
++    def cover_key(self):
++        if self.cover_spec is not None:
++            style, color = self.cover_spec
++            return ('design', style, tuple(color), self.display_name())
++        first = self.pages[0]
++        return (first.id, first.rev, first.w, first.h, first.paper, tuple(first.color),
++                first.board, first.pdf, first.pdf_page, first.rot)
 +
-+def board_box(page, box):
-+    """Pad the accumulated whiteboard bounds for the overview, cover and export."""
-     if box is None:
-         return page.w / 2 - 400, page.h / 2 - 300, page.w / 2 + 400, page.h / 2 + 300
-     # Pad, and keep a sensible minimum size and shape.
-@@ -746,7 +775,7 @@
- def ink_on(page):
-     """Tell the items which kind of paper they are about to be drawn on."""
-     r, g, b = page.color[:3]
--    Stroke.on_dark = page.pdf is None and 0.299 * r + 0.587 * g + 0.114 * b < 0.45
-+    Stroke.paper_state.dark = page.pdf is None and 0.299 * r + 0.587 * g + 0.114 * b < 0.45
- 
- 
- def render_page(cr, page, printing=False, paper=True, ink=True):
-@@ -768,7 +797,7 @@
-         return
-     ink_on(page)
-     if not paper:
--        Stroke.on_dark = True   # nothing underneath to multiply with
-+        Stroke.paper_state.dark = True   # nothing underneath to multiply with
-     for it in page.items:
-         it.draw(cr)
- 
-@@ -1063,8 +1092,9 @@
- 
-     @staticmethod
-     def _swap(seq, out, into):
--        gone = {id(obj) for _, obj in out}
--        seq[:] = [obj for obj in seq if id(obj) not in gone]
-+        if out:
-+            gone = {id(obj) for _, obj in out}
-+            seq[:] = [obj for obj in seq if id(obj) not in gone]
-         for index, obj in sorted(into, key=lambda pair: pair[0]):
-             seq.insert(min(index, len(seq)), obj)
- 
-@@ -1217,7 +1247,14 @@
-                     items.append(data)
-                 # Tombstones are only needed until every device has seen the removal; cap them.
-                 gone = sorted(page.gone)[-GONE_LIMIT:]
--                page._blob = (page.rev, json.dumps({'items': items, 'gone': gone}, separators=(',', ':')))
-+                if page.board and len(items) >= 512:
-+                    # Encode in bounded batches so input can run between encoder calls.
-+                    chunks = [json.dumps(items[i:i+128], separators=(',', ':'))[1:-1]
-+                              for i in range(0, len(items), 128)]
-+                    blob = '{"items":[' + ','.join(chunks) + '],"gone":' + json.dumps(gone, separators=(',', ':')) + '}'
-+                else:
-+                    blob = json.dumps({'items': items, 'gone': gone}, separators=(',', ':'))
-+                page._blob = (page.rev, blob)
+     def cover(self):
++        key = self.cover_key()
++        if self._cover_key != key:
++            self._cover = None
++            self._cover_key = key
+         if self._cover is None and self.cover_spec is not None:
+             self._cover = render_cover(self.cover_spec, self.display_name())
+         if self._cover is None:
+@@ -1240,20 +1277,16 @@
+             pages.append(d)
+             has_image = any(it.kind == 'i' for it in page.items)
+             if page._blob is None or page._blob[0] != page.rev or has_image:
+-                items = []
++                fragments = []
+                 for it in page.items:
+-                    data = it.to_json(ctx)
+-                    data['id'] = item_id(it)
+-                    items.append(data)
+-                # Tombstones are only needed until every device has seen the removal; cap them.
+-                gone = sorted(page.gone)[-GONE_LIMIT:]
+-                if page.board and len(items) >= 512:
+-                    # Encode in bounded batches so input can run between encoder calls.
+-                    chunks = [json.dumps(items[i:i+128], separators=(',', ':'))[1:-1]
+-                              for i in range(0, len(items), 128)]
+-                    blob = '{"items":[' + ','.join(chunks) + '],"gone":' + json.dumps(gone, separators=(',', ':')) + '}'
+-                else:
+-                    blob = json.dumps({'items': items, 'gone': gone}, separators=(',', ':'))
++                    if it.kind == 's':
++                        view = it if hasattr(it, '_save_json') else it.save_view()
++                        fragments.append(view._save_json)
++                    else:
++                        data = it.to_json(ctx)  # image indices belong to this archive
++                        data['id'] = item_id(it)
++                        fragments.append(json.dumps(data, separators=(',', ':')))
++                blob = '{"items":[' + ','.join(fragments) + '],"gone":' + page.gone_json() + '}'
+                 page._blob = (page.rev, blob)
              blobs[page.id] = page._blob[1]
          meta = {'format': 'inkpad', 'version': 3, 'pages': pages, 'id': self.id,
-                 'gone': sorted(self.gone_pages)[-GONE_LIMIT:]}
-@@ -1335,6 +1372,8 @@
-             for k, data in enumerate(content['items']):
+@@ -1278,7 +1311,12 @@
+     @staticmethod
+     def _write(path, snap):
+         tmp = path + '.tmp'
+-        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as z:
++        Document._archive(tmp, snap)
++        os.replace(tmp, path)
++
++    @staticmethod
++    def _archive(target, snap):
++        with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as z:
+             z.writestr('document.json', snap['json'])
+             for page_id, blob in snap['pages'].items():
+                 z.writestr('pages/%s.json' % page_id, blob)
+@@ -1288,11 +1326,65 @@
+                 z.writestr(zipfile.ZipInfo('pdf/%d.pdf' % i), data)  # stored: PDFs are already compressed
+             for i, data in enumerate(snap['images']):
+                 z.writestr(zipfile.ZipInfo('img/%d.png' % i), data)
+-        os.replace(tmp, path)
++
++    @staticmethod
++    def write_autosave(path, snap, expect):
++        # Compress once. Lock only the signature check and atomic replacement;
++        # save_now or sync may legitimately win between two retries.
++        with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
++                                         suffix='.tmp', delete=False) as stream:
++            tmp = stream.name
++        try:
++            Document._archive(tmp, snap)
++            for attempt in range(5):
++                with file_lock:
++                    if file_sign(path) != expect:
++                        raise Changed(path)
++                    try:
++                        os.replace(tmp, path)
++                        return file_sign(path)
++                    except OSError as exc:
++                        if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 4:
++                            raise
++                time.sleep(0.04 * 2 ** attempt)
++        finally:
++            if os.path.exists(tmp):
++                os.unlink(tmp)
+ 
+     def stale(self):
+         """Whether the file was written by something else (a sync) since this document read it."""
+         return self.path is not None and self.sign is not None and file_sign(self.path) not in (None, self.sign)
++
++    def merge_view(self):
++        """Give the merge worker private page lists, metadata and undo state.
++        Merge compares item IDs only. Item geometry and render caches stay on
++        the editor thread. Install the result only against the captured revision.
++        """
++        self.stamp()
++        draft = copy(self)
++        draft.listeners, draft.undo_stack, draft.redo_stack = [], [], []
++        draft.gone_pages = self.gone_pages.copy()
++        draft.pages = []
++        for live in self.pages:
++            page = copy(live)
++            page.gone = live.gone.copy()
++            page.items = live.items.copy()
++            for item in page.items:
++                item_id(item)
++            draft.pages.append(page)
++        return draft
++
++    def accept_merge(self, draft):
++        if self.rev != draft.rev:
++            self.pages, self.gone_pages = draft.pages, draft.gone_pages
++            self._order, self.order_mt = draft._order, draft.order_mt
++            self.rev = draft.rev
++            self.undo_stack.clear()
++            self.redo_stack.clear()
++            self.emit('pages')
++            for page in self.pages:
++                self.emit('dirty', page, None)
++        self.emit('state')
+ 
+     def absorb(self):
+         """Take in what something else wrote to the file, keeping what was done here since."""
+@@ -1373,7 +1465,7 @@
                  item = _KINDS[data['k']].from_json(data, ctx)
                  item.id = data.get('id') or _digest('%s/%d/%s' % (page.id, k, json.dumps(data, sort_keys=True)))
-+                if page.board and len(content['items']) >= 512 and item.kind == 's':
-+                    item.save_view()._packed = data.get('q')
+                 if page.board and len(content['items']) >= 512 and item.kind == 's':
+-                    item.save_view()._packed = data.get('q')
++                    item.save_view(data.get('q'))
                  page.items.append(item)
              page.gone = set(content.get('gone', []))
              page.mt, page._sign = d.get('mt', 0.0), _page_sign(page)
---- a/minimap.py
-+++ b/minimap.py
-@@ -1,13 +1,14 @@
- """The whiteboard navigator: a small map of where the board is written on, with the
- part on screen marked, the zoom level, and a button that brings all of it into view."""
-+import cairo
- from gi.repository import GLib, Graphene, Gsk, Gtk
+--- a/board_performance.py
++++ b/board_performance.py
+@@ -72,7 +72,13 @@
+ def frozen_page(page):
+     """Snapshot page membership and mutable fields before a worker reads them."""
+     result = copy(page)
+-    result.gone = page.gone.copy()
++    if page._gone_json is not None and page._gone_json[0] == page.gone:
++        result.gone = page._gone_json[0]
++    else:
++        result.gone = frozenset(page.gone)
++        # Order once when the set changes; subsequent captures reuse the tuple.
++        result.gone_json()
++        page._gone_json = result._gone_json
+     result.items = []
+     for item in page.items:
+         if item.kind == 's':
+@@ -94,7 +100,7 @@
  
- from .i18n import tr
- from . import icons
--from .geom import densify, union
-+from .geom import union
-+from .board_performance import BoardOverview
- from .icons import Icon
--from .model import page_box
--from .render import rgba
-+from .render import rgba, texture_from_surface
+ def save_job(doc):
+     """Capture one revision on the GTK thread. Return a callable for the save thread."""
+-    if any(p.pdf is not None for p in doc.pages) or not any(map(large_board, doc.pages)):
++    if not any(map(large_board, doc.pages)):
+         snapshot = doc.snapshot()
+         return lambda: snapshot
+     doc.stamp()
+--- a/board_tiles.py
++++ b/board_tiles.py
+@@ -1,6 +1,8 @@
+ """Viewport-sized working set of reusable raster tiles for an infinite whiteboard."""
+ from collections import OrderedDict
+ from math import ceil, floor
++
++from time import monotonic
  
- MAP_W, MAP_H = 216, 150
- _VIEW_FILL = rgba(0.21, 0.52, 0.89, 0.22)
-@@ -18,9 +19,8 @@
-     def __init__(self, canvas):
-         super().__init__(width_request=MAP_W, height_request=MAP_H, overflow=Gtk.Overflow.HIDDEN)
-         self.canvas = canvas
--        self.cells = set()     # occupied grid cells of the board's content
--        self.cell = 1.0        # their size in page points
--        self.box = None        # the page area the cells cover
-+        self.overview = BoardOverview()
-+        self._ink_key = self._ink_layer = None
-         self._fit = None       # (region x0, region y0, scale, offset x, offset y) of the last frame
-         drag = Gtk.GestureDrag()
-         drag.connect('drag-begin', lambda g, x, y: self._go(x, y))
-@@ -37,21 +37,8 @@
-         if canvas.doc is None:
+ import cairo
+ from gi.repository import Graphene
+@@ -9,6 +11,7 @@
+ from .model import draw_paper, ink_on
+ from .render import texture_from_surface
+ 
++FRAME_SECONDS = 0.006
+ TILE = 256
+ BUCKET = 256  # document points, independent of display zoom
+ CACHE_TILES = 96  # about 48 MiB including Cairo surfaces and GDK textures
+@@ -49,9 +52,11 @@
+ 
+ 
+ class Tile:
+-    def __init__(self, tx, ty, sx, sy):
+-        self.surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, TILE, TILE)
++    def __init__(self, tx, ty, sx, sy, surface=None):
++        self.surface = surface or cairo.ImageSurface(cairo.FORMAT_ARGB32, TILE, TILE)
+         self.texture = None
++        self.pending = None
++        self.tail = []
+         self.box = (tx * TILE / sx, ty * TILE / sy,
+                     (tx + 1) * TILE / sx, (ty + 1) * TILE / sy)
+         self.cr = cairo.Context(self.surface)
+@@ -71,6 +76,21 @@
+         self.index = None
+         self.scale = None
+         self.tiles = OrderedDict()
++        self.pool = []
++        self.tick = 0
++
++    def recycle(self, tile):
++        if len(self.pool) < 16:
++            self.pool.append(tile.surface)
++
++    def next_frame(self, canvas):
++        if not self.tick:
++            def redraw(widget, clock):
++                self.tick = 0
++                if widget._board_tiles is self:
++                    widget.queue_draw()
++                return False
++            self.tick = canvas.add_tick_callback(redraw)
+ 
+     def added(self, items, hidden):
+         if self.index is not None:
+@@ -81,7 +101,10 @@
              return
-         page = canvas.doc.pages[canvas.current_page_index()]
--        self.box = x0, y0, x1, y1 = page_box(page)
--        cell = max((x1 - x0) / 64, (y1 - y0) / 44, 1e-6)
--        cells = set()
--        for it in page.items:
--            if it.kind in ('i', 't'):
--                bx0, by0, bx1, by1 = it.bbox
--                for cx in range(int((bx0 - x0) / cell), int((bx1 - x0) / cell) + 1):
--                    for cy in range(int((by0 - y0) / cell), int((by1 - y0) / cell) + 1):
--                        cells.add((cx, cy))
--            else:
--                line = it.polyline()
--                if line:
--                    for p in (densify(line, cell * 0.45) if len(line) > 1 else line):
--                        cells.add((int((p[0] - x0) / cell), int((p[1] - y0) / cell)))
--        self.cell, self.cells = cell, cells
-+        self.overview.refresh(page)
-+        self._ink_key = None
-         self.queue_draw()
+         ink_on(self.page)
+         for tile in self.tiles.values():
+-            tile.paint(items, hidden)
++            if tile.pending is None:
++                tile.paint(items, hidden)
++            else:
++                tile.tail.extend(it for it in items if intersects(it.bbox, tile.box))
  
-     def do_snapshot(self, snap):
-@@ -60,23 +47,37 @@
-         if view is None:
-             return
-         w, h = self.get_width(), self.get_height()
-+        if w <= 0 or h <= 0:
-+            return
-         # The map covers the content and wherever the view currently is.
--        rx0, ry0, rx1, ry1 = union(self.box, view) if self.box else view
-+        rx0, ry0, rx1, ry1 = union(self.overview.box, view) if self.overview.box else view
-         pad = 0.04 * max(rx1 - rx0, ry1 - ry0)
-         rx0, ry0, rx1, ry1 = rx0 - pad, ry0 - pad, rx1 + pad, ry1 + pad
-         s = min(w / (rx1 - rx0), h / (ry1 - ry0))
-         ox, oy = (w - (rx1 - rx0) * s) / 2, (h - (ry1 - ry0) * s) / 2
-         self._fit = (rx0, ry0, s, ox, oy)
+     def dirty(self, rect):
+         self.index = None
+@@ -90,9 +113,11 @@
+         else:
+             for key, tile in list(self.tiles.items()):
+                 if intersects(rect, tile.box):
+-                    del self.tiles[key]
++                    self.recycle(self.tiles.pop(key))
  
--        if self.cells:
-+        if self.overview.cells:
-             # In the panel's own text colour, so the blocks show in light and dark themes alike.
-             ink = self.get_color()
--            ink.alpha = 0.55
--            bx, by = self.box[0], self.box[1]
--            side = max(self.cell * s + 0.6, 2.0)   # a little overlap, so neighbours read as one block
--            for cx, cy in self.cells:
--                snap.append_color(ink, Graphene.Rect().init(ox + (bx + cx * self.cell - rx0) * s,
--                                                            oy + (by + cy * self.cell - ry0) * s, side, side))
-+            # The ink layer changes independently of the viewport indicator.
-+            dev = self.get_scale_factor()
-+            key = (self.overview, w, h, dev, self._fit, ink.red, ink.green, ink.blue)
-+            if self._ink_key != key:
-+                surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w * dev, h * dev)
-+                cr = cairo.Context(surface)
-+                cr.scale(dev, dev)
-+                cr.set_source_rgba(ink.red, ink.green, ink.blue, 0.55)
-+                bx, by = self.overview.origin
-+                cell = self.overview.cell
-+                side = max(cell * s + 0.6, 2.0)
-+                for cx, cy in self.overview.cells:
-+                    cr.rectangle(ox + (bx + cx * cell - rx0) * s,
-+                                 oy + (by + cy * cell - ry0) * s, side, side)
-+                    cr.fill()
-+                self._ink_layer = texture_from_surface(surface)
-+                self._ink_key = key
-+            snap.append_texture(self._ink_layer, Graphene.Rect().init(0, 0, w, h))
-         rect = Graphene.Rect().init(ox + (view[0] - rx0) * s, oy + (view[1] - ry0) * s,
-                                     (view[2] - view[0]) * s, (view[3] - view[1]) * s)
-         snap.append_color(_VIEW_FILL, rect)
-@@ -119,8 +120,9 @@
-             self.zoom.set_label('%d%%' % round(self.canvas.zoom * 100))
-             self.map.queue_draw()
- 
--    def content_changed(self):
-+    def content_changed(self, kind, *args):
-         """The board was drawn on: update the picture shortly, not on every stroke point."""
-+        self.map.overview.changed(kind, *args)
-         if self.get_visible() and not self._timer:
-             self._timer = GLib.timeout_add(350, self._render)
- 
-@@ -130,6 +132,7 @@
-         return False
- 
-     def show_for(self, board):
-+        self.map.overview = BoardOverview()
-         self.set_visible(board)
-         if board:
-             self.map.render()
+     def snapshot(self, canvas, snap, i):
++        deadline = monotonic() + FRAME_SECONDS
++        unfinished = False
+         page = self.page
+         full = canvas._full_size(page)
+         if full != self.scale:
+@@ -105,21 +130,41 @@
+         dx, dy = TILE * (w / page.w) / sx, TILE * (h / page.h) / sy
+         cols = range(floor(-x / dx), ceil((canvas.get_width() - x) / dx))
+         rows = range(floor(-y / dy), ceil((canvas.get_height() - y) / dy))
++        limit = max(CACHE_TILES, (len(rows) + 1) * (len(cols) + 1))
+         ink_on(page)
+         for ty in rows:
+             for tx in cols:
+                 key = tx, ty
+                 tile = self.tiles.get(key)
+                 if tile is None:
+-                    self.tiles[key] = tile = Tile(tx, ty, sx, sy)
++                    if monotonic() >= deadline:
++                        unfinished = True
++                        continue
++                    if not self.pool and len(self.tiles) >= limit:
++                        oldest = next(iter(self.tiles))
++                        if oldest[0] not in cols or oldest[1] not in rows:
++                            self.recycle(self.tiles.pop(oldest))
++                    surface = self.pool.pop() if self.pool else None
++                    self.tiles[key] = tile = Tile(tx, ty, sx, sy, surface)
+                     draw_paper(tile.cr, page, tile.box)
+-                    tile.paint(self.index.query(tile.box), canvas._hidden)
++                    tile.pending = iter(tuple(self.index.query(tile.box)))
+                 else:
+                     self.tiles.move_to_end(key)
++                if tile.pending is not None:
++                    while monotonic() < deadline:
++                        item = next(tile.pending, None)
++                        if item is None:
++                            if tile.tail:
++                                tile.pending, tile.tail = iter(tile.tail), []
++                                continue
++                            tile.pending = None
++                            break
++                        tile.paint((item,), canvas._hidden)
++                    unfinished |= tile.pending is not None
+                 if tile.texture is None:
+                     tile.texture = texture_from_surface(tile.surface)
+                 snap.append_texture(tile.texture, Graphene.Rect().init(x + tx * dx, y + ty * dy, dx, dy))
+-        # A high-DPI monitor can need more tiles than the normal retention limit.
+-        limit = max(CACHE_TILES, (len(rows) + 1) * (len(cols) + 1))
+         while len(self.tiles) > limit:
+-            self.tiles.popitem(last=False)
++            self.recycle(self.tiles.popitem(last=False)[1])
++        if unfinished:
++            self.next_frame(canvas)
 --- a/window.py
 +++ b/window.py
-@@ -16,6 +16,7 @@
- from .icons import Icon, TextureView
+@@ -17,7 +17,7 @@
  from .minimap import Minimap
  from .library import LibraryView, Store, fitted, menu_popover
-+from .board_performance import save_job
- from .model import Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface
+ from .board_performance import save_job
+-from .model import Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface
++from .model import Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface, file_sign, merge
  from .prefs import PrefsDialog, apply_theme
  from .render import texture_from_surface
-@@ -95,6 +96,7 @@
-         self.canvas.on_scribble = lambda n: self.st.get('scribble_toast', True) and self.toast(tr('已擦除 %d 项') % n, tr('撤销'), self._undo)
-         self.canvas.on_pull_add = self._pull_add
+ from .sidebar import Sidebar
+@@ -87,9 +87,12 @@
+         self.tool = self._prev_tool = 'pen'
+         self._save_timer = 0
+         self._save_thread = None
++        self._open_token = None
++        self._incoming = None
+         self._loading = False
  
-+        self._quiet_pending = None
-         self._sync_busy = False
-         self._sync_error = None
-         self._sync_next = None    # a sync asked for while one was running: (quiet, only the open notebook?)
-@@ -681,7 +683,7 @@
-             c = self.canvas
-             pts = [(20 + 240 * t, 22 + 7 * math.sin(t * 2 * math.pi), 0.6) for t in (i / 40 for i in range(41))]
-             item = Stroke('hl', c.hl_color, w, pts) if hl else Stroke('ball', c.pen_color, w, pts)
--            Stroke.on_dark = True   # plain blending: the preview has no paper underneath
-+            Stroke.paper_state.dark = True   # plain blending: the preview has no paper underneath
-             item.draw(cr)
-             preview.set_texture(texture_from_surface(surface))
+         self.canvas = Canvas()
++        self.connect('notify::is-active', lambda *_: self.canvas.window_focus_changed(self.is_active()))
+         self.canvas.connect('view-changed', lambda *_: self._update_status())
+         self.canvas.on_erase_done = self._erase_done
+         # After scribbling something out, how much went, with Undo (Preferences: "Show Undo after scribbling out").
+@@ -179,6 +182,7 @@
+         return False
  
-@@ -1354,7 +1356,7 @@
- 
-     def _doc_event(self, kind, *args):
-         # Every kind of change counts: erasing, for one, only announces a new state.
--        self.minimap.content_changed()
-+        self.minimap.content_changed(kind, *args)
-         if kind == 'state':
-             self._update_title()
-             self.undo_btn.set_sensitive(bool(self.doc.undo_stack))
-@@ -1395,11 +1397,11 @@
+     def change_language(self, value):
++        self._open_token = self._incoming = None
+         """Switch the interface language now, by rebuilding the window in place."""
+         self.canvas._cancel()
+         self.save_now()
+@@ -1397,16 +1401,18 @@
          self._relocate(doc)
          if not self._absorb(doc):
              return False
--        snap, path, sign = doc.snapshot(), doc.path, doc.sign
-+        snapshot, path, sign, revision = save_job(doc), doc.path, doc.sign, doc.rev
++        cover_key = doc.cover_key()
+         snapshot, path, sign, revision = save_job(doc), doc.path, doc.sign, doc.rev
  
          def work():
              try:
--                result, error = Document.write_snapshot(path, snap, sign), None
-+                result, error = Document.write_snapshot(path, snapshot(), sign), None
+-                result, error = Document.write_snapshot(path, snapshot(), sign), None
++                snap = snapshot()
++                result, error = Document.write_autosave(path, snap, sign), None
              except Exception as exc:
                  result, error = None, exc
-             GLib.idle_add(done, result, error)
-@@ -1418,8 +1420,8 @@
+-            GLib.idle_add(done, result, error)
+-
+-        def done(result, error):
++            GLib.idle_add(done, result, error, snap['cover'] if error is None else None)
++
++        def done(result, error, cover):
+             latest = self._save_thread is thread   # not so when save_now() has written since
+             if latest:
+                 self._save_thread = None
+@@ -1420,6 +1426,8 @@
              else:
                  if latest and doc.path == path:
                      doc.sign = result
--                if doc.saved_rev < snap['rev']:
--                    doc.saved_rev = snap['rev']
-+                if doc.saved_rev < revision:
-+                    doc.saved_rev = revision
++                    if doc.cover_key() == cover_key:
++                        doc._cover_key, doc._cover = cover_key, cover
+                 if doc.saved_rev < revision:
+                     doc.saved_rev = revision
              return False
- 
-         thread = self._save_thread = threading.Thread(target=work, daemon=True)
-@@ -1618,6 +1620,25 @@
-             # Not forgotten: it runs when this one is over. The whole library outranks one notebook.
-             was = self._sync_next
-             self._sync_next = (quiet and (was is None or was[0]), only and (was is None or was[1]))
-+            return
-+        if quiet and self.in_editor() and self.doc is not None and self.doc.path and (self.canvas._op is not None
-+                or self._save_thread is not None or self.doc.modified):
-+            # The editor's autosave owns this revision. A periodic sync must not join
-+            # its worker or force a synchronous save between strokes.
-+            if self.doc.modified and not self._save_timer and self._save_thread is None:
-+                self._schedule_save()
-+            if self._quiet_pending is None:
-+                self._quiet_pending = only
+@@ -1434,23 +1442,79 @@
+         the file could not be read."""
+         if doc is None or not doc.stale():
+             return True
+-        try:
+-            if doc.modified or doc is not self.doc:
+-                doc.absorb()
+-                if doc is self.doc:
+-                    self._update_status()
+-                return True
+-            fresh = Document.load(doc.path)
+-        except Exception as exc:
+-            self.toast(tr('无法打开笔记本') + ': %s' % exc)
++        path = doc.path
++        if self._incoming == (doc, path):
+             return False
+-        tab = self._current_tab()
+-        view = self.canvas.view_state()
+-        if tab is not None:
+-            tab['doc'] = fresh
+-        self.set_document(fresh)
+-        self.canvas.restore_view(view)
+-        return True
++        self._incoming = (doc, path)
 +
-+                def retry():
-+                    scope, self._quiet_pending = self._quiet_pending, None
-+                    if self.get_application() is not None:
-+                        self.sync_now(True, scope)
++        def current():
++            return (self._incoming == (doc, path) and self.doc is doc
++                    and doc.path == path and self.in_editor())
++
++        def painted_or_saving():
++            return self.canvas._op is not None or self._save_thread is not None
++
++        def received(fresh, error):
++            if not current():
++                if self._incoming == (doc, path):
++                    self._incoming = None
++                return False
++            if painted_or_saving():
++                GLib.timeout_add(50, received, fresh, error)
++                return False
++            if error is None and fresh.sign == file_sign(path) and doc.stale() and doc.modified:
++                revision = doc.rev
++                draft = doc.merge_view()
++                def merged(result, exc):
++                    if not current():
++                        return False
++                    if painted_or_saving():
++                        GLib.timeout_add(50, merged, result, exc)
++                        return False
++                    if doc.rev != revision:
++                        return received(fresh, None)
++                    self._incoming = None
++                    if exc is not None:
++                        self.toast(tr('无法打开笔记本') + ': %s' % exc)
++                    elif fresh.sign != file_sign(path):
++                        self._absorb(doc)
++                    elif doc.stale():
++                        doc.sign = fresh.sign
++                        doc.accept_merge(draft)
++                        self._schedule_save()
 +                    return False
-+
-+                GLib.timeout_add(1500, retry)
-+            else:
-+                self._quiet_pending = self._quiet_pending and only
-             return
-         only = only and self.in_editor() and self.doc is not None and bool(self.doc.path)
-         began = time.monotonic()
---- a/sidebar.py
-+++ b/sidebar.py
-@@ -1,10 +1,12 @@
- """Editor sidebar: page thumbnails in two columns, outline and bookmarks."""
-+import threading
- import cairo
- from gi.repository import GLib, Gtk
- 
- from .i18n import tr
- from . import icons
- from .icons import Icon, TextureView
-+from .board_performance import frozen_page, large_board
- from .model import ink_on, page_surface
- from .render import texture_from_surface, worker
- 
-@@ -21,6 +23,7 @@
-         self._marks = {}
-         self._dirty = set()
-         self._timer = 0
-+        self._board_busy = False
- 
-         tabs = Gtk.Box(halign=Gtk.Align.CENTER, margin_top=10, margin_bottom=8)
-         tabs.add_css_class('linked')
-@@ -140,7 +143,7 @@
-     # -- thumbnails, rendered lazily while the sidebar is visible -----------
- 
-     def _schedule(self):
--        if not self._timer and self._dirty:
-+        if not self._timer and self._dirty and not self._board_busy:
-             self._timer = GLib.timeout_add(350, self._flush)
- 
-     def _flush(self):
-@@ -157,10 +160,36 @@
-             if page.pdf is not None:
-                 worker().submit(3, lambda page=page: page in self._views, page, pw, ph,
-                                 lambda surface, page=page: self._compose(page, surface, False))
-+            elif large_board(page):
-+                self._board_busy = True
-+                self._board_thumbnail(page, view, pw, ph)
-+                break
-             else:
-                 view.set_texture(texture_from_surface(page_surface(page, 0, (pw, ph))))
-         self._schedule()
-         return False
-+
-+    def _board_thumbnail(self, page, view, width, height):
-+        frozen = frozen_page(page)
-+
-+        def done(surface):
-+            self._board_busy = False
-+            if self._views.get(page) is view:
-+                if page.rev != frozen.rev:
-+                    self._dirty.add(page)
-+                elif surface is not None:
-+                    view.set_texture(texture_from_surface(surface))
-+            self._schedule()
++                self._background(lambda: merge(draft, fresh), merged)
++                return False
++            self._incoming = None
++            if error is not None:
++                self.toast(tr('无法打开笔记本') + ': %s' % error)
++            elif fresh.sign != file_sign(path):
++                self._absorb(doc)
++            elif doc.stale():
++                tab = self._current_tab()
++                view = self.canvas.view_state()
++                if tab is not None:
++                    tab['doc'] = fresh
++                self.set_document(fresh)
++                self.canvas.restore_view(view)
 +            return False
 +
-+        def render():
-+            surface = None
-+            try:
-+                surface = page_surface(frozen, 0, (width, height))
-+            finally:
-+                GLib.idle_add(done, surface)
++        self._read_document(path, received)
++        return False
 +
-+        threading.Thread(target=render, name='inkpad-board-thumbnail', daemon=True).start()
++    def _read_document(self, path, done):
++        self._background(lambda: Document.load(path), done)
++
++    @staticmethod
++    def _background(operation, done):
++        def read():
++            try:
++                fresh = operation()
++            except Exception as exc:
++                GLib.idle_add(done, None, exc)
++            else:
++                GLib.idle_add(done, fresh, None)
++        threading.Thread(target=read, daemon=True, name='inkpad-load').start()
  
-     def _compose(self, page, surface, paper):
-         view = self._views.get(page)
+     def _relocate(self, doc):
+         """Find the open notebook again after a sync renamed or moved its file, as another
+@@ -1565,9 +1629,11 @@
+         self._watched = [0, None]
+ 
+     def _close_request(self, *_):
++        self._open_token = self._incoming = None
+         self.canvas._cancel()
+         self._remember_view()
+-        self.save_now()
++        if not self.save_now():
++            return True
+         settings.save(self.st)
+         return False
+ 
+@@ -1599,9 +1665,11 @@
+                 del views[old]
+ 
+     def go_home(self):
++        self._open_token = self._incoming = None
+         self.canvas._cancel()
+         self._remember_view()
+-        self.save_now()
++        if not self.save_now():
++            return
+         self.tabs = []   # closed: it may sync, and opening it again reads it afresh
+         self._fill_tabs()
+         self.library.refresh()
+@@ -1815,17 +1883,27 @@
+     def open_notebook(self, path):
+         """Show a notebook in its tab, opening one for it if it is not open yet."""
+         self._prune_tabs()
++        token = self._open_token = object()
+         tab = next((t for t in self.tabs if t['doc'].path == path), None)
+-        if tab is None:
+-            try:
+-                doc = Document.load(path)
+-            except Exception as exc:
+-                self._error(tr('无法打开笔记本'), exc)
+-                return
+-            tab = {'doc': doc, 'view': None}
+-        # One notebook is open at a time: the one before is saved and let go of.
++        if tab is not None:
++            self._open_tab(tab)
++            return
++
++        def received(doc, error):
++            if self._open_token is token and self.get_application() is not None:
++                if error is not None:
++                    self._error(tr('无法打开笔记本'), error)
++                else:
++                    self._open_tab({'doc': doc, 'view': None})
++            return False
++        self._read_document(path, received)
++
++    def _open_tab(self, tab):
++        self._open_token = self._incoming = None
++        path = tab['doc'].path
+         self._remember_view()
+-        self.save_now()
++        if not self.save_now():
++            return
+         self.tabs = [tab]
+         self._show_tab(tab)
+         memo = self.st.get('views', {}).get(tab['doc'].id)
 --- a/canvas.py
 +++ b/canvas.py
-@@ -14,6 +14,7 @@
- import cairo
- from gi.repository import Adw, Gdk, GLib, GObject, Graphene, Gsk, Gtk, Pango
+@@ -217,6 +217,9 @@
+         self._tg = None                # running touch pan/zoom
+         self._fling = 0
+         self.palm_ms = 80              # touches this soon after a pen event are the resting hand
++        self._uncertain = {}
++        self._contact_guard = None
++        self._focus_guard_until = 0
+         self._pen_seen = -10 ** 9
  
-+from .board_tiles import BoardTiles
- from .i18n import tr
- from . import geom
- from .geom import intersects, union
-@@ -129,6 +130,7 @@
-         self._dev = 1.0
-         self._tops = []
-         self._cw = self._ch = 0.0
-+        self._board_tiles = None
-         self._cache = {}
-         self._pending = {}
-         self._bgs = collections.OrderedDict()   # rendered PDF backgrounds, most recently used last
-@@ -271,6 +273,7 @@
-             self.doc.listeners.remove(self._doc_event)
-         self.doc = doc
-         doc.listeners.append(self._doc_event)
-+        self._board_tiles = None
-         self._cache.clear()
-         self._pending.clear()
-         self._bgs.clear()
-@@ -1636,6 +1639,14 @@
-         return strips
+         super().__init__(focusable=True, hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+@@ -819,7 +822,10 @@
+             done, point = native.compute_point(self, Graphene.Point().init(x - nx, y - ny))
+             if done:
+                 x, y = point.x, point.y
+-        self._touch(name, event.get_event_sequence(), x, y)
++        seq = event.get_event_sequence()
++        broad = bool(name == 'begin' and self._contact_guard and native and
++                     self._contact_guard(event, seq, native.get_surface(), self._dev))
++        self._touch(name, seq, x, y, broad)
+         return True
  
-     def _doc_event(self, kind, *args):
-+        tiles = self._board_tiles
-+        if tiles is not None:
-+            if kind == 'pages':
-+                self._board_tiles = None
-+            elif kind == 'added' and args[0] is tiles.page:
-+                tiles.added(args[1], self._hidden)
-+            elif kind == 'dirty' and args[0] is tiles.page:
-+                tiles.dirty(args[1])
-         if kind == 'added':
-             page, items = args
-             entry = self._cache.get(page)
-@@ -1690,7 +1701,13 @@
-                 rect = _rect(x, y, w, h)
-                 snap.append_outset_shadow(outline.init_from_rect(rect, 0), _SHADOW, 0, 2, 0, 10)
-                 snap.append_color(_WHITE if page.pdf is not None else rgba(*page.color), rect)
--            entry = self._ensure(page, i)
-+            if board and page.pdf is None:
-+                if self._board_tiles is None or self._board_tiles.page is not page:
-+                    self._board_tiles = BoardTiles(page)
-+                self._board_tiles.snapshot(self, snap, i)
-+                entry = None
-+            else:
-+                entry = self._ensure(page, i)
-             if entry is not None:
-                 # Only the strips inside the viewport are uploaded and drawn.
-                 k = h / page.h / entry.sy
-@@ -2377,6 +2394,8 @@
-         self.queue_draw()
+     def _raw_pen_event(self, kind, event):
+@@ -1007,6 +1013,8 @@
+     def _palm(self):
+         """The pen is at the screen: whatever touches it now is the hand, so undo what it did."""
+         self._stop_fling()
++        self._rejected.update(self._uncertain)
++        self._uncertain.clear()
+         if not self._touches:
+             return
+         self._rejected.update(self._touches)
+@@ -1034,20 +1042,43 @@
+             self._configure_adj(h, v)
+             self._zoom_changed()
  
-     def _repaint_page(self, page, rect):
-+        if self._board_tiles is not None and self._board_tiles.page is page:
-+            self._board_tiles.dirty(rect)
-         entry = self._cache.get(page)
-         if entry is not None:
-             self._repaint(entry, page, rect)
+-    def _touch(self, kind, seq, x, y):
++    def window_focus_changed(self, active):
++        # The pen may have been used in another window. A touch arriving with
++        # activation must not immediately reposition the page.
++        self._focus_guard_until = GLib.get_monotonic_time() + 200_000 if active else float('inf')
++        if not active:
++            self._palm()
++
++    def _touch(self, kind, seq, x, y, broad=False):
+         if kind == 'begin':
+             if self._pen_active():
+                 self._rejected.add(seq)
+                 self.log('touch ignored: the pen is at work')
+                 return
+             self.log('touch begins, %d on the screen' % (len(self._touches) + 1))
++            if self._focus_guard_until == float('inf'):
++                self._rejected.add(seq)
++                return
++            if broad:
++                # Quarantine this sequence before adding it to a pan or pinch.
++                self._uncertain[seq] = (GLib.get_monotonic_time() + 200_000, x, y)
++                return
+             self._touches[seq] = (x, y)
+             self._touch_reset(x, y)
++            if self._tg and self._focus_guard_until > GLib.get_monotonic_time():
++                self._tg['guard_until'] = self._focus_guard_until
+         elif kind == 'update':
++            wait = self._uncertain.get(seq)
++            if wait:
++                if GLib.get_monotonic_time() < wait[0]:
++                    return
++                del self._uncertain[seq]
++                self._touch('begin', seq, wait[1], wait[2])
+             if seq in self._touches:
+                 self._touches[seq] = (x, y)
+                 self._touch_update()
+         else:
++            self._uncertain.pop(seq, None)
+             self._rejected.discard(seq)
+             if self._touches.pop(seq, None) is not None:
+                 self._touch_reset(x, y, kind == 'end')
+@@ -1176,6 +1207,8 @@
+             return
+         if g['draw']:
+             self._move(cx, cy, 0.5)
++            return
++        if GLib.get_monotonic_time() < g.get('guard_until', 0):
+             return
+         if not g['moved']:
+             # A small dead zone, so that a brush of the hand does not move the page.

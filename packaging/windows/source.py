@@ -10,8 +10,8 @@ from urllib.parse import quote
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-PIN = "89e53f4df9dfe80e5fd32af2cd51e1e996c4298f"
-PIN_SHA256 = "f65288be094e7832cb364ce415ca25269d50f6b17e27d62bfea06151f27a6c9b"
+PIN = "7f32215e00a96506612af337daff06e268544e34"
+PIN_SHA256 = "a822c3436929899ca24f8d42f8dec28612f6b714d8ec681dfcbc340ea201d6de"
 REPO = "LoveProgramming-cc/Inkpad-gnome"
 
 

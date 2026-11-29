@@ -86,6 +86,7 @@ def stage_runtime(root, env):
 def patch_whiteboard(target):
     """Apply our reviewed unified diff to the staged app without an external patch tool."""
     patch = (SOURCE / "whiteboard.patch").read_text(encoding="utf-8").splitlines(True)
+    postimages = json.loads((SOURCE / "whiteboard-postimages.json").read_text(encoding="ascii"))
     index = 0
     while index < len(patch):
         header = re.fullmatch(r"--- a/([a-z_]+[.]py)\n", patch[index])
@@ -93,6 +94,13 @@ def patch_whiteboard(target):
             raise ValueError("Invalid whiteboard patch header")
         path = target / header[1]
         lines = path.read_text(encoding="utf-8").splitlines(True)
+        # When the GNOME changes have been merged, the selected upstream file
+        # may already be byte-for-byte the reviewed postimage (normalise EOLs).
+        if hashlib.sha256("".join(lines).encode("utf-8")).hexdigest() == postimages.get(header[1]):
+            index += 2
+            while index < len(patch) and not patch[index].startswith("--- a/"):
+                index += 1
+            continue
         offset = 0
         index += 2
         while index < len(patch) and patch[index].startswith("@@"):
@@ -128,8 +136,14 @@ def stage_app(upstream, payload, env):
     source = upstream / "inkpad"
     shutil.copytree(source,app/"inkpad",ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     patch_whiteboard(app / "inkpad")
-    shutil.copyfile(SOURCE/"board_tiles.py", app/"inkpad/board_tiles.py")
-    shutil.copyfile(SOURCE/"board_performance.py", app/"inkpad/board_performance.py")
+    shutil.copyfile(SOURCE/"windows_touch.py", app/"inkpad/windows_touch.py")
+    canvas_path = app/"inkpad/canvas.py"
+    canvas = canvas_path.read_text(encoding="utf-8")
+    hook = "        self._contact_guard = None"
+    if canvas.count(hook) != 1:
+        raise ValueError("Review the upstream touch contact hook")
+    canvas_path.write_text(canvas.replace(hook,
+        "        from .windows_touch import broad_contact\n        self._contact_guard = broad_contact"), encoding="utf-8")
     shutil.copyfile(SOURCE/"windows_platform.py",app/"inkpad/windows_platform.py")
     shutil.copyfile(SOURCE/"windows_drive_login.py",app/"inkpad/windows_drive_login.py")
     for stem in ("ptext","pdf","library","prefs","window"):
