@@ -83,10 +83,9 @@ def stage_runtime(root, env):
     if not list((root/"bin").glob("libpoppler-glib-*.dll")):raise RuntimeError("Missing Poppler GLib")
 
 
-def patch_whiteboard(target):
+def patch_sources(target, patch_name, postimages=None):
     """Apply our reviewed unified diff to the staged app without an external patch tool."""
-    patch = (SOURCE / "whiteboard.patch").read_text(encoding="utf-8").splitlines(True)
-    postimages = json.loads((SOURCE / "whiteboard-postimages.json").read_text(encoding="ascii"))
+    patch = (SOURCE / patch_name).read_text(encoding="utf-8").splitlines(True)
     index = 0
     while index < len(patch):
         header = re.fullmatch(r"--- a/([a-z_]+[.]py)\n", patch[index])
@@ -96,7 +95,7 @@ def patch_whiteboard(target):
         lines = path.read_text(encoding="utf-8").splitlines(True)
         # When the GNOME changes have been merged, the selected upstream file
         # may already be byte-for-byte the reviewed postimage (normalise EOLs).
-        if hashlib.sha256("".join(lines).encode("utf-8")).hexdigest() == postimages.get(header[1]):
+        if postimages and hashlib.sha256("".join(lines).encode("utf-8")).hexdigest() == postimages.get(header[1]):
             index += 2
             while index < len(patch) and not patch[index].startswith("--- a/"):
                 index += 1
@@ -135,7 +134,9 @@ def stage_app(upstream, payload, env):
     app = payload / "app"
     source = upstream / "inkpad"
     shutil.copytree(source,app/"inkpad",ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    patch_whiteboard(app / "inkpad")
+    postimages = json.loads((SOURCE / "whiteboard-postimages.json").read_text(encoding="ascii"))
+    patch_sources(app / "inkpad", "whiteboard.patch", postimages)
+    patch_sources(app / "inkpad", "sync.patch")
     sys.path.insert(0, str(SOURCE))
     from painting_build import install as install_painting
     install_painting(SOURCE, WORK, payload)

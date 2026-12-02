@@ -1,0 +1,188 @@
+--- a/model.py
++++ b/model.py
+@@ -513,5 +513,5 @@
+         if cached is None or cached[0] != self.gone:
+             gone = frozenset(self.gone)
+-            cached = self._gone_json = (gone, json.dumps(sorted(gone)[-GONE_LIMIT:], separators=(',', ':')))
++            cached = self._gone_json = (gone, json.dumps(sorted(gone), separators=(',', ':')))
+         return cached[1]
+ 
+@@ -826,7 +826,4 @@
+ 
+ 
+-GONE_LIMIT = 20000
+-
+-
+ # Held while a notebook file is compared with what is expected to be there and then replaced:
+ # by an editor saving it, and by a sync putting another device's version in its place. Without
+@@ -1291,5 +1288,5 @@
+             blobs[page.id] = page._blob[1]
+         meta = {'format': 'inkpad', 'version': 3, 'pages': pages, 'id': self.id,
+-                'gone': sorted(self.gone_pages)[-GONE_LIMIT:]}
++                'gone': sorted(self.gone_pages)}
+         if self.order_mt:
+             meta['order_mt'] = self.order_mt
+--- a/gdrive.py
++++ b/gdrive.py
+@@ -814,5 +814,9 @@
+                 nid = notebook_id(path)
+         except Exception:
+-            continue  # not a readable notebook; leave it alone
++            # A known path still exists. An unreadable ID must never publish a deletion.
++            previous = same_as.get((in_trash, rel))
++            if previous:
++                skip_ids.add(previous[0])
++            continue
+         if os.path.abspath(path) in skip:
+             skip_ids.add(nid)
+@@ -839,5 +843,6 @@
+             os.makedirs(os.path.dirname(target), exist_ok=True)
+             target = _unique(target)
+-            shutil.move(path, target)
++            with file_lock:
++                shutil.move(path, target)
+             # A folder in the trash that this leaves empty goes with it.
+             folder = os.path.dirname(path)
+@@ -924,6 +929,7 @@
+                 untouched = local_same and _stat(path) == stat
+                 if untouched and not mine_sent:
+-                    agreed[nid] = ('written ' + _stat(theirs), _stat(theirs))
+                     os.replace(theirs, path)   # nothing here that the cloud's version lacks
++                    final_stat = _stat(path)
++                    agreed[nid] = ('written ' + final_stat, final_stat)
+                     summary['down'] += 1
+                     return
+@@ -942,7 +948,10 @@
+                         # If another device wrote over that without having seen it, it is not;
+                         # then what was written here is put back into it.
+-                        if not any(merge(their_doc, here_doc)):
+-                            agreed[nid] = ('written ' + _stat(theirs), _stat(theirs))
++                        revision = their_doc.rev
++                        merge(their_doc, here_doc)
++                        if their_doc.rev == revision:
+                             os.replace(theirs, path)
++                            final_stat = _stat(path)
++                            agreed[nid] = ('written ' + final_stat, final_stat)
+                             summary['down'] += 1
+                             return
+--- a/window.py
++++ b/window.py
+@@ -19,5 +19,6 @@
+ from .library import LibraryView, Store, fitted, menu_popover
+ from .board_performance import save_job
+-from .model import Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface, file_sign, merge
++import zipfile
++from .model import file_lock, Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface, file_sign, merge
+ from .prefs import PrefsDialog, apply_theme
+ from .render import texture_from_surface
+@@ -1400,5 +1401,7 @@
+             self._schedule_save()
+             return False
+-        self._relocate(doc)
++        if not self._relocate(doc):
++            self._follow_sync()
++            return False
+         if not self._absorb(doc):
+             return False
+@@ -1523,21 +1526,29 @@
+         if doc.sign is None or not doc.path or os.path.exists(doc.path):
+             return True
+-        for path in gdrive._scan(self.store.root)[0].values():
++        path = self._find_synced_document(self.store.root, doc.id)
++        if path:
++            doc.path, doc.sign = path, (0, 0)
++            if doc is self.doc:
++                self._update_title()
++            return True
++        # Keep the signature: a later autosave must not recreate the old path.
++        return False
++
++    @staticmethod
++    def _find_synced_document(folder, doc_id):
++        for path in gdrive._scan(folder)[0].values():
+             try:
+-                same = notebook_id(path) == doc.id
++                with zipfile.ZipFile(path) as archive:
++                    same = archive.read('id').decode() == doc_id
+             except Exception:
+                 same = False
+             if same:
+-                doc.path, doc.sign = path, (0, 0)   # its content may be another too
+-                if doc is self.doc:
+-                    self._update_title()
+-                return True
+-        doc.sign = None   # gone: if it is written again, it is as a new file
+-        return False
++                return path
++        return None
+ 
+     def _follow_sync(self):
+         """After a sync the open notebook may have been merged, replaced, moved or deleted."""
+         doc = self.doc
+-        if doc is None or self._current_tab() is None:
++        if doc is None or (not self.in_editor() and self._current_tab() is None):
+             return False
+         if self.canvas._op is not None:
+@@ -1546,7 +1557,9 @@
+             if self._relocate(doc):
+                 self._absorb(doc)
+-            elif not doc.modified:
+-                # Deleted on another device: it is in the trash here now.
+-                self.tabs = []
++            else:
++                if not self._save_deleted_edits(doc):
++                    return False
++                self._incoming = None
++                self.tabs = [tab for tab in self.tabs if tab['doc'] is not doc]
+                 self._fill_tabs()
+                 self.library.refresh()
+@@ -1558,4 +1571,25 @@
+             self._absorb(doc)
+         return False
++
++    def _save_deleted_edits(self, doc):
++        if not doc.modified:
++            return True
++        with file_lock:
++            target = self._find_synced_document(self.store.trash_dir, doc.id)
++            if target is None:
++                self.toast(tr('保存失败') + ': ' + tr('已删除'))
++                return False
++            prior_path, prior_sign = doc.path, doc.sign
++            try:
++                doc.path, doc.sign = target, (0, 0)
++                # Read and merge before writing. A failure must leave the trash copy intact.
++                doc.absorb()
++                doc.save()
++            except Exception as exc:
++                self._error(tr('保存失败'), exc)
++                return False
++            finally:
++                doc.path, doc.sign = prior_path, prior_sign
++        return True
+ 
+     def save_now(self):
+@@ -1572,6 +1606,8 @@
+         if doc is not None and doc.path and doc.modified:
+             try:
+-                self._relocate(doc)
+-                doc.save()
++                with file_lock:
++                    if not self._relocate(doc):
++                        return self._save_deleted_edits(doc)
++                    doc.save()
+             except Exception as exc:
+                 self._error(tr('保存失败'), exc)
+@@ -1733,6 +1769,11 @@
+             self._sync_checked = True
+ 
++        last_report = None
+         def progress(fraction, text):
+-            GLib.idle_add(lambda: self.library.set_sync_progress(fraction, text) and False)
++            nonlocal last_report
++            now = time.monotonic()
++            if last_report is None or now - last_report >= 0.1 or fraction >= 1.0:
++                last_report = now
++                GLib.idle_add(lambda: self.library.set_sync_progress(fraction, text) and False)
+ 
+         def work():

@@ -114,13 +114,20 @@ class Session:
         self.process.stdout.close()
 
 
-def merge_files(path, remote):
+def merge_files(path, remote, untouched):
     if not is_painting(path) or not is_painting(remote):
         raise ValueError("两份文件的格式不同")
-    worker = Session(path)
+    worker = Session(remote if untouched else path)
     try:
         worker.load()
-        worker.call("merge",path=str(remote))
+        reply = worker.call("merge", path=str(path if untouched else remote))
+        if untouched and not reply["changed"]:
+            return False  # The downloaded archive already contains everything.
+        if untouched:
+            # gdrive calls this while holding file_lock on both paths.
+            worker.path = Path(path)
+            worker.sign = signature(path)
         worker.save()
+        return True
     finally:
         worker.close()

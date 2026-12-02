@@ -59,7 +59,12 @@ def install(source, work, payload):
                         here_doc, their_doc = Document.load(path), Document.load(theirs)
                     except ValueError:
                         from .painting.session import merge_files
-                        merge_files(path, theirs)
+                        if not merge_files(path, theirs, untouched):
+                            os.replace(theirs, path)
+                            stat = _stat(path)
+                            agreed[nid] = ('written ' + stat, stat)
+                            summary['down'] += 1
+                            return
                         os.remove(theirs)
                         summary['merged'] += 1
                         base, base_local, mine_sent = entry['md5'], None, False

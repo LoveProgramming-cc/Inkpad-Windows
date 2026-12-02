@@ -154,7 +154,9 @@ async function dispatch(a) {
     case 'merge': {
       const other=await PaintDocument.load(new Blob([await readFile(a.path)]));
       if(other.id!==doc.id) throw Error('文件已经被另一份文稿替换');
-      paintMerge(doc,other); index=Math.min(index,doc.layers.length-1); return result(true);
+      const rev=doc.rev;
+      paintMerge(doc,other); index=Math.min(index,doc.layers.length-1);
+      return {...result(true), changed:doc.rev!==rev};
     }
     case 'begin': {
       const l=editable(); erasing=a.brush==='strokeeraser';
