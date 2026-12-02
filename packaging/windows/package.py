@@ -136,6 +136,9 @@ def stage_app(upstream, payload, env):
     source = upstream / "inkpad"
     shutil.copytree(source,app/"inkpad",ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     patch_whiteboard(app / "inkpad")
+    sys.path.insert(0, str(SOURCE))
+    from painting_build import install as install_painting
+    install_painting(SOURCE, WORK, payload)
     shutil.copyfile(SOURCE/"windows_touch.py", app/"inkpad/windows_touch.py")
     canvas_path = app/"inkpad/canvas.py"
     canvas = canvas_path.read_text(encoding="utf-8")
@@ -226,6 +229,10 @@ def compile_launcher(upstream,work,payload,env):
     subprocess.run([VC/"bin/Hostx64/x64/cl.exe","/nologo","/MT","/O2","/std:c++17","/EHsc","/utf-8",
                     SOURCE/"check_shortcut.cpp","/Fe:check_shortcut.exe","/link","ole32.lib","uuid.lib"],
                    env=env,cwd=work,check=True)
+    subprocess.run([VC/"bin/Hostx64/x64/cl.exe","/nologo","/MT","/O2","/std:c++17","/EHsc","/utf-8",
+                    SOURCE/"painting_video.cpp", "/Fe:"+str(payload/"app/inkpad/painting/video.exe"),
+                    "/link","ole32.lib","mfplat.lib","mfreadwrite.lib","mfuuid.lib"],
+                   env=env,cwd=work,check=True)
     return ico
 
 
@@ -258,7 +265,7 @@ def main():
     (release/"SHA256.txt").write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name+"\n"
                                              for p in (setup,user_setup,portable)),encoding="ascii")
     subprocess.run([sys.executable, "-I", "-B", SOURCE/"verify.py", release, work/"payload.json"],env=env,check=True)
-    out=WORK/"dist"
+    out=Path(os.environ.get("INKPAD_WINDOWS_ARTIFACTS", WORK/"dist"))
     out.mkdir(exist_ok=True)
     for artifact in (setup,user_setup,portable,release/"SHA256.txt"):
         os.replace(artifact,out/artifact.name)
