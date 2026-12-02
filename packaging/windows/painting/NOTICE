@@ -1,0 +1,6 @@
+Drawing, pixel operations and the inkpaint v1 codec in paint/ and core/ come from
+LoveProgramming-cc/Inkpad-Web at 5ba5aac065d061f95b60440f56eaf4ec737ed922.
+See LICENSE-Web. Windows supplies its own GTK window, input and local storage.
+File layout and tool semantics were also checked against Inkpad-Android at
+63342b9f6c76ea45bf1e5472d9a153ffd7a298db and Inkpad-iOS at
+bdfed92e4f36cc3f8229edc499261e22bfc903d5.

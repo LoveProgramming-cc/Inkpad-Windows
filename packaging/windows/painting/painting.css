@@ -1,0 +1,33 @@
+.inkpainting .paint-subcard { background: alpha(currentColor,.045); border-radius: 12px; }
+.inkpainting, .inkpainting-dialog {
+    --accent-bg-color: #3584e4;
+    --accent-fg-color: white;
+    --accent-color: #0461be;
+}
+@media (prefers-color-scheme: dark) {
+    .inkpainting, .inkpainting-dialog { --accent-color: #81d0ff; }
+}
+.inkpainting .paint-selected { background: alpha(#3584e4,.14); border-radius: 9px; }
+.inkpainting switch:checked, .inkpainting scale highlight,
+.inkpainting check:checked, .inkpainting-dialog .suggested-action {
+    background-color: #3584e4;
+}
+.inkpainting .pill button { font-weight: normal; min-width: 25px; }
+.inkpainting .pill scale highlight { background: #3584e4; }
+.inkpainting .card { border-radius: 16px; }
+
+.inkpainting .gn-header button.paint-active {
+    background: white;
+    color: #224d8a;
+    border-radius: 9px;
+}
+
+.inkpainting .paint-more .paint-subcard { border-radius: 14px; }
+.inkpainting .paint-more .paint-caption { opacity: .62; font-size: .82em; }
+.inkpainting .paint-more .paint-row { padding: 0; font-weight: normal; border-radius: 14px; }
+.inkpainting .paint-more .paint-paper-dot { padding: 0; min-width: 34px; min-height: 34px; border-radius: 50%; background: transparent; box-shadow: none; }
+.inkpainting .paint-more .paint-texture > button { min-height: 34px; padding: 0 10px; }
+
+.inkpainting .paint-more { font-size: 14px; }
+.inkpainting .paint-more .paint-texture > button { font-weight: normal; }
+.inkpainting .paint-more .paint-paper-dot { border: none; }
