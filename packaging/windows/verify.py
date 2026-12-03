@@ -123,6 +123,8 @@ def main():
          Path(__file__).with_name("test_synced_painting.py"),install/"app"])
     run([install/"runtime/bin/python3.14.exe","-I","-B","-X","utf8",
          Path(__file__).with_name("test_sync_deletions.py"),install/"app"])
+    run([install/"runtime/bin/python3.14.exe","-I","-B","-X","utf8",
+         Path(__file__).with_name("test_legacy_erasures.py"),install/"app"])
     saved = note.read_bytes()
     links[0].unlink()
     run(install_command)

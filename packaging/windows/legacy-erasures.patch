@@ -1,0 +1,166 @@
+--- a/model.py
++++ b/model.py
+@@ -841,4 +841,27 @@
+ 
+ 
++class IncompleteErasures(Exception):
++    """An older writer kept only the lexicographically largest deletion IDs."""
++
++
++def ambiguous_erasures(local, remote):
++    """Whether adding local-only items could reverse an erase by a capped writer."""
++    def missing(ids, present, gone):
++        if len(gone) != 20000:
++            return False
++        cutoff = min(gone)
++        return any(key < cutoff and key not in present for key in ids)
++
++    pages = {p.id: p for p in remote.pages}
++    if missing((p.id for p in local.pages), pages, remote.gone_pages):
++        return True
++    for page in local.pages:
++        other = pages.get(page.id)
++        if other is not None and len(other.gone) == 20000:
++            if missing((item_id(i) for i in page.items), {item_id(i) for i in other.items}, other.gone):
++                return True
++    return False
++
++
+ class Changed(Exception):
+     """The file is no longer the one that the document was read from or last written to."""
+@@ -1388,4 +1411,6 @@
+         with file_lock:
+             other = Document.load(self.path)
++            if ambiguous_erasures(self, other):
++                raise IncompleteErasures(tr('删除记录不完整；保留了本机修改，请另存副本。'))
+             self.sign = other.sign
+         if any(merge(self, other)):
+@@ -1401,4 +1426,6 @@
+                 try:
+                     self.absorb()   # never write over what a sync brought: fold it in first
++                except IncompleteErasures:
++                    raise
+                 except Exception:
+                     pass            # unreadable; this document is the better of the two
+--- a/gdrive.py
++++ b/gdrive.py
+@@ -47,5 +47,5 @@
+ from .i18n import tr
+ from . import settings
+-from .model import Document, file_lock, merge, notebook_id, set_notebook_id
++from .model import Document, IncompleteErasures, ambiguous_erasures, file_lock, merge, notebook_id, set_notebook_id
+ 
+ SCOPE = 'https://www.googleapis.com/auth/drive.file'
+@@ -586,4 +586,23 @@
+         drive.download(file_id, dest)
+     return fetch
++
++
++def _keep_before_erasure(root, path):
++    """Keep a byte-exact, unscanned recovery copy before accepting an ambiguous remote erase."""
++    folder = os.path.join(root, '.sync-recovery')
++    os.makedirs(folder, exist_ok=True)
++    tmp = os.path.join(folder, uuid.uuid4().hex + '.tmp')
++    try:
++        shutil.copyfile(path, tmp)
++        with open(tmp, 'rb') as stream:
++            digest = hashlib.sha256()
++            for block in iter(lambda: stream.read(1 << 20), b''):
++                digest.update(block)
++        target = os.path.join(folder, digest.hexdigest() + EXT)
++        if not os.path.isfile(target):
++            os.replace(tmp, target)
++    finally:
++        if os.path.exists(tmp):
++            os.remove(tmp)
+ 
+ 
+@@ -949,4 +968,18 @@
+                         base, base_local, mine_sent = entry['md5'], None, False
+                         continue
++                    if here_doc.id == their_doc.id and ambiguous_erasures(here_doc, their_doc):
++                        if not untouched:
++                            raise IncompleteErasures(name)
++                        # Local content matches the last sync. Preserve the entire old version
++                        # outside the synced tree before accepting the tablet's visible page.
++                        try:
++                            _keep_before_erasure(root, path)
++                            os.replace(theirs, path)
++                        except OSError as exc:
++                            raise IncompleteErasures(name) from exc
++                        final_stat = _stat(path)
++                        agreed[nid] = ('written ' + final_stat, final_stat)
++                        summary['down'] += 1
++                        return
+                     if untouched:
+                         # The cloud's version ought to be a later one of what this device sent.
+@@ -968,4 +1001,6 @@
+                     os.remove(theirs)
+                     summary['merged'] += 1
++                except IncompleteErasures:
++                    raise
+                 except Exception:
+                     # Only if merging is not possible is the remote version kept as a notebook
+@@ -982,4 +1017,5 @@
+     steps = len(ids) + 2
+     moved = 0
++    ambiguous = []
+     unmended = []   # notebooks here that lack their PDFs and could not be given them back
+     for n, nid in enumerate(ids):
+@@ -1060,5 +1096,9 @@
+                 push(nid, entry)  # edited, or brought back, after the deletion: that wins
+             else:
+-                settle(nid, entry, before)
++                try:
++                    settle(nid, entry, before)
++                except IncompleteErasures:
++                    ambiguous.append(name)
++                    continue
+             # Name, folder and trash state travel separately from the content.
+             where, there = (here[1], here[2]), (entry.get('path'), bool(entry.get('trashed')))
+@@ -1096,4 +1136,6 @@
+         _save(state_path, state)
+         report(1.0, '')
++        if ambiguous:
++            raise DriveError(tr('“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。') % ambiguous[0])
+         return summary
+     report((steps - 1) / steps, tr('正在更新云端目录…'))
+@@ -1134,4 +1176,6 @@
+     _save(state_path, state)
+     report(1.0, '')
++    if ambiguous:
++        raise DriveError(tr('“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。') % ambiguous[0])
+     if unmended:
+         raise DriveError(tr('“%s”缺少它的 PDF 或图片，暂时无法补全：%s') % unmended[0])
+--- a/window.py
++++ b/window.py
+@@ -1488,5 +1488,10 @@
+                         self._schedule_save()
+                     return False
+-                self._background(lambda: merge(draft, fresh), merged)
++                def merge_pending():
++                    from .model import IncompleteErasures, ambiguous_erasures
++                    if ambiguous_erasures(draft, fresh):
++                        raise IncompleteErasures(tr('删除记录不完整；保留了本机修改，请另存副本。'))
++                    return merge(draft, fresh)
++                self._background(merge_pending, merged)
+                 return False
+             self._incoming = None
+--- a/i18n.py
++++ b/i18n.py
+@@ -37,4 +37,6 @@
+ 
+ EN = {
++    '删除记录不完整；保留了本机修改，请另存副本。': 'Deletion history is incomplete. Save a separate copy to keep local edits.',
++    '“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。': 'Sync paused for “%s” because its deletion history is incomplete. Both versions have been kept.',
+     '显示滚动条': 'Show scrollbars',
+     '只能用鼠标拖动滑块；点击滑块以外的地方不会跳转，手指和笔不会碰到它': 'Only the mouse can drag the handle; clicking beside it does nothing, and fingers and the pen pass through',
+--- a/i18n_ja.py
++++ b/i18n_ja.py
+@@ -2,4 +2,6 @@
+ 
+ JA = {
++    '删除记录不完整；保留了本机修改，请另存副本。': '削除履歴が不完全です。ローカルの変更を別のコピーとして保存してください。',
++    '“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。': '「%s」の削除履歴が不完全なため、この文書の同期を一時停止し、両方の版を保持しました。',
+     '显示滚动条': 'スクロールバーを表示',
+     '只能用鼠标拖动滑块；点击滑块以外的地方不会跳转，手指和笔不会碰到它': 'つまみはマウスでのみドラッグできます。つまみ以外をクリックしても移動せず、指やペンには反応しません',

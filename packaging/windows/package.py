@@ -88,7 +88,7 @@ def patch_sources(target, patch_name, postimages=None):
     patch = (SOURCE / patch_name).read_text(encoding="utf-8").splitlines(True)
     index = 0
     while index < len(patch):
-        header = re.fullmatch(r"--- a/([a-z_]+[.]py)\n", patch[index])
+        header = re.fullmatch(r"--- a/([a-z_][a-z_0-9]*[.]py)\n", patch[index])
         if not header or patch[index + 1] != "+++ b/" + header[1] + "\n":
             raise ValueError("Invalid whiteboard patch header")
         path = target / header[1]
@@ -140,6 +140,7 @@ def stage_app(upstream, payload, env):
     sys.path.insert(0, str(SOURCE))
     from painting_build import install as install_painting
     install_painting(SOURCE, WORK, payload)
+    patch_sources(app / "inkpad", "legacy-erasures.patch")
     shutil.copyfile(SOURCE/"windows_touch.py", app/"inkpad/windows_touch.py")
     canvas_path = app/"inkpad/canvas.py"
     canvas = canvas_path.read_text(encoding="utf-8")
